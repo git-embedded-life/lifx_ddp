@@ -981,6 +981,7 @@ class LIFXDDPProxy:
         self._last_seq_offset: dict[tuple[str, int], tuple[int, int]] = {}
         self._last_packet_time: float = 0.0
         self._last_dirty_time: float = 0.0
+        self._last_unmatched_warn_time: float = 0.0
         self._idle_handled: bool = True
 
         self._frame_event = asyncio.Event()
@@ -1115,6 +1116,20 @@ class LIFXDDPProxy:
 
         if packet.payload:
             end = packet.offset + len(packet.payload)
+            LOG.debug(
+                "DDP packet id=%d offset=%d (ch %d..%d) len=%d seq=%d type=%s push=%s from %s:%d",
+                packet.dest_id,
+                packet.offset,
+                packet.offset + 1,
+                end,
+                len(packet.payload),
+                packet.sequence,
+                packet.pixel_format,
+                packet.is_push,
+                addr[0],
+                addr[1],
+            )
+            self._warn_if_unmatched(packet, end, now)
             buf = self._ensure_buffer(packet.dest_id, end)
             buf[packet.offset : end] = packet.payload
             self._formats[packet.dest_id] = packet.pixel_format
@@ -1124,6 +1139,46 @@ class LIFXDDPProxy:
         if packet.is_push:
             self._stage_dirty_ids()
             self._frame_event.set()
+
+    def _warn_if_unmatched(self, packet: DDPPacket, end: int, now: float) -> None:
+        """Emit a rate-limited warning when a DDP packet hits no configured light."""
+        if not self.targets:
+            return
+        if now - self._last_unmatched_warn_time < 10.0:
+            return
+
+        targets = self._targets_for_id(packet.dest_id)
+        if not targets:
+            self._last_unmatched_warn_time = now
+            LOG.warning(
+                "Received DDP packet for id=%d, but no configured lights use that ddp_id",
+                packet.dest_id,
+            )
+            return
+
+        pkt_start = packet.offset
+        default_fmt = packet.pixel_format
+        for target in targets:
+            t_start = target.cfg.offset
+            t_end = t_start + target.byte_length(default_fmt)
+            if pkt_start < t_end and end > t_start:
+                return
+
+        self._last_unmatched_warn_time = now
+        min_ch = min(t.cfg.start_channel for t in targets)
+        max_ch = max(t.cfg.start_channel + t.byte_length(default_fmt) - 1 for t in targets)
+        LOG.warning(
+            "DDP packet id=%d offset=%d (channels %d..%d) did not match any configured light "
+            "(configured range: %d..%d). If xLights is sending absolute show channels, "
+            "uncheck 'Keep Channel Numbers' on the DDP controller in xLights (or update "
+            "start_channel in config.json).",
+            packet.dest_id,
+            pkt_start,
+            pkt_start + 1,
+            end,
+            min_ch,
+            max_ch,
+        )
 
     def _stage_dirty_ids(self) -> None:
         if not self._dirty_ids:

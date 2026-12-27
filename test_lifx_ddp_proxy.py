@@ -214,6 +214,18 @@ class TestProxyRouting(unittest.TestCase):
         self.assertEqual(proxy.stats_packets, 1)
         self.assertEqual(proxy.stats_dropped_dups, 1)
 
+    def test_unmatched_offset_warns_rate_limited(self) -> None:
+        proxy, _, _ = self._build_proxy()
+        pkt1 = make_ddp_packet(bytes([255, 255, 255] * 4), seq=1, offset=3780)
+        pkt2 = make_ddp_packet(bytes([255, 0, 0] * 4), seq=2, offset=3780)
+        with self.assertLogs("lifx_ddp", level="WARNING") as cm:
+            proxy.handle_datagram(pkt1, ("192.168.1.10", 50000))
+            proxy.handle_datagram(pkt2, ("192.168.1.10", 50000))
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("offset=3780", cm.output[0])
+        self.assertIn("channels 3781..3792", cm.output[0])
+        self.assertIn("Keep Channel Numbers", cm.output[0])
+
     def test_status_query_reply(self) -> None:
         proxy, _, _ = self._build_proxy()
         transport = MagicMock()
