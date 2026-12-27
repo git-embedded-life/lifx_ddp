@@ -1,0 +1,50 @@
+{
+  "ddp": {
+    "bind": "0.0.0.0",
+    "port": 4048,
+    "frame_timeout_ms": 100
+  },
+  "output": {
+    "max_fps": 20,
+    "duration_ms": 0,
+    "gamma": 1.0,
+    "brightness_scale": 1.0,
+    "kelvin": 3500,
+    "auto_power_on": true,
+    "keepalive_seconds": 0,
+    "idle_timeout_seconds": 0,
+    "idle_power_off": false
+  },
+  "discovery": {
+    "enabled": false,
+    "interval_seconds": 15,
+    "broadcast_addr": null
+  },
+  "lights": [
+    {
+      "name": "Porch Left",
+      "mac": "d0:73:d5:00:00:01",
+      "ip": "192.168.1.101",
+      "ddp_id": 1,
+      "start_channel": 1,
+      "mode": "single"
+    },
+    {
+      "name": "Porch Right",
+      "mac": "d0:73:d5:00:00:02",
+      "ip": "192.168.1.102",
+      "ddp_id": 1,
+      "start_channel": 4,
+      "mode": "single"
+    },
+    {
+      "name": "Garage Strip",
+      "mac": "d0:73:d5:00:00:03",
+      "ip": "192.168.1.103",
+      "ddp_id": 1,
+      "start_channel": 7,
+      "mode": "multizone",
+      "zones": 16
+    }
+  ]
+}
