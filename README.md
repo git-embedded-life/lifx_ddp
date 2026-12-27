@@ -39,8 +39,7 @@ sudo mkdir -p /opt/lifx-ddp /etc/lifx-ddp
 sudo cp lifx_ddp_proxy.py requirements.txt /opt/lifx-ddp/
 sudo cp config.example.json /etc/lifx-ddp/config.json
 
-python3 -m venv /opt/lifx-ddp/.venv
-/opt/lifx-ddp/.venv/bin/pip install -r /opt/lifx-ddp/requirements.txt
+sudo pip3 install -r /opt/lifx-ddp/requirements.txt
 ```
 
 ### 1. Discover Your LIFX Lights
@@ -48,7 +47,7 @@ python3 -m venv /opt/lifx-ddp/.venv
 Run the built-in discovery helper to generate a starter config JSON with each light's label, MAC, IP, mode, zone count, and sequential 1-based `start_channel`s:
 
 ```bash
-/opt/lifx-ddp/.venv/bin/python /opt/lifx-ddp/lifx_ddp_proxy.py --discover
+python3 /opt/lifx-ddp/lifx_ddp_proxy.py --discover
 ```
 
 Save/merge the output into `/etc/lifx-ddp/config.json` and adjust `start_channel`, `zones`, or `name` to match your xLights layout.

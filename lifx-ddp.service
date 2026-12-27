@@ -8,7 +8,7 @@ Type=simple
 User=lifx-ddp
 Group=lifx-ddp
 WorkingDirectory=/opt/lifx-ddp
-ExecStart=/opt/lifx-ddp/.venv/bin/python /opt/lifx-ddp/lifx_ddp_proxy.py --config /etc/lifx-ddp/config.json
+ExecStart=/usr/bin/python3 /opt/lifx-ddp/lifx_ddp_proxy.py --config /etc/lifx-ddp/config.json
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
