@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import json
 import struct
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import lifx_ddp_proxy as mod
 
@@ -240,6 +243,84 @@ class TestProxyRouting(unittest.TestCase):
         self.assertEqual(cfg.port, 4048)
         self.assertEqual(len(cfg.lights), 3)
         self.assertEqual(cfg.lights[2].zones, 16)
+
+    def test_discover_outputs_pure_valid_config_json(self) -> None:
+        class FakeProduct:
+            def __init__(self, multizone: bool, extended_multizone: bool) -> None:
+                self.multizone = multizone
+                self.extended_multizone = extended_multizone
+
+        class FakeBulb:
+            def __init__(self, mac: str, ip: str, label: str, product: int, zones_count: int = 1) -> None:
+                self.mac_addr = mac
+                self.ip_addr = ip
+                self.label = label
+                self.product = product
+                self.zones_count = zones_count
+                self.color_zones = None
+
+            def get_version(self) -> None:
+                pass
+
+            def get_hostfirmware(self) -> None:
+                pass
+
+            def get_label(self) -> None:
+                pass
+
+            def get_extended_color_zones(self) -> None:
+                pass
+
+        class FakeDiscovery:
+            def __init__(self, loop, parent, broadcast_ip=None) -> None:
+                self.parent = parent
+
+            def start(self) -> None:
+                print("stray stdout noise from library")
+                self.parent.register(FakeBulb("d0:73:d5:00:00:01", "192.168.1.101", "Porch", 27))
+                self.parent.register(FakeBulb("d0:73:d5:00:00:02", "192.168.1.102", "Beam", 38, zones_count=16))
+
+            def cleanup(self) -> None:
+                pass
+
+        fake_alix = types.SimpleNamespace(LifxDiscovery=FakeDiscovery)
+        fake_products = {
+            27: FakeProduct(False, False),
+            38: FakeProduct(True, True),
+        }
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with (
+            patch.object(mod, "_import_aiolifx", return_value=(fake_alix, None, fake_products, None)),
+            contextlib.redirect_stdout(stdout_buf),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = asyncio.run(mod.run_discover_cli(0.01, "192.168.1.255"))
+
+        self.assertEqual(rc, 0)
+        self.assertIn("stray stdout noise", stderr_buf.getvalue())
+
+        raw_json = stdout_buf.getvalue()
+        doc = json.loads(raw_json)
+        self.assertEqual(doc["discovery"]["broadcast_addr"], "192.168.1.255")
+        self.assertEqual(len(doc["lights"]), 2)
+        self.assertEqual(doc["lights"][0]["start_channel"], 1)
+        self.assertEqual(doc["lights"][0]["mode"], "single")
+        self.assertEqual(doc["lights"][1]["start_channel"], 4)
+        self.assertEqual(doc["lights"][1]["mode"], "multizone")
+        self.assertEqual(doc["lights"][1]["zones"], 16)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
+            tmp.write(raw_json)
+            tmp_path = Path(tmp.name)
+        try:
+            loaded = mod.load_config(str(tmp_path))
+            self.assertEqual(len(loaded.lights), 2)
+            self.assertEqual(loaded.broadcast_addr, "192.168.1.255")
+            self.assertEqual(loaded.lights[1].zones, 16)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     def test_legacy_rle_color_zones(self) -> None:
         device = MagicMock()

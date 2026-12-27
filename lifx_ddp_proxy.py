@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import colorsys
+import contextlib
 from dataclasses import dataclass, field
 import inspect
 import json
@@ -1375,27 +1376,29 @@ async def run_discover_cli(seconds: float, broadcast_addr: Optional[str]) -> int
         pass
 
     registry = DiscoveryRegistry(on_reg, on_unreg)
-    discovery = _create_discovery(alix, loop, registry, broadcast_addr)
     print(f"Scanning for LIFX lights for {seconds:.1f}s...", file=sys.stderr)
-    discovery.start()
-    try:
-        await asyncio.sleep(seconds)
-        # Query zones for any discovered multizone lights.
-        for bulb in found.values():
-            is_mz, is_ext = _detect_multizone_capabilities(bulb, products_dict)
-            if is_ext:
-                try:
-                    bulb.get_extended_color_zones()
-                except Exception:
-                    pass
-            elif is_mz:
-                try:
-                    bulb.get_all_color_zones()
-                except Exception:
-                    pass
-        await asyncio.sleep(1.5)
-    finally:
-        discovery.cleanup()
+    # Redirect any stray stdout output from dependencies to stderr so stdout stays pure JSON.
+    with contextlib.redirect_stdout(sys.stderr):
+        discovery = _create_discovery(alix, loop, registry, broadcast_addr)
+        discovery.start()
+        try:
+            await asyncio.sleep(seconds)
+            # Query zones for any discovered multizone lights.
+            for bulb in found.values():
+                is_mz, is_ext = _detect_multizone_capabilities(bulb, products_dict)
+                if is_ext:
+                    try:
+                        bulb.get_extended_color_zones()
+                    except Exception:
+                        pass
+                elif is_mz:
+                    try:
+                        bulb.get_all_color_zones()
+                    except Exception:
+                        pass
+            await asyncio.sleep(1.5)
+        finally:
+            discovery.cleanup()
 
     if not found:
         print("No LIFX lights found on the local network.", file=sys.stderr)
@@ -1419,7 +1422,7 @@ async def run_discover_cli(seconds: float, broadcast_addr: Optional[str]) -> int
             "name": label,
             "mac": mac,
             "ip": ip,
-            "ddp_id": 1,
+            "ddp_id": DDP_ID_DISPLAY,
             "start_channel": next_channel,
             "mode": "multizone" if is_mz else "single",
         }
@@ -1428,16 +1431,32 @@ async def run_discover_cli(seconds: float, broadcast_addr: Optional[str]) -> int
         lights_cfg.append(entry)
         next_channel += zone_count * 3
 
-    print(
-        json.dumps(
-            {
-                "ddp": {"bind": "0.0.0.0", "port": DDP_PORT},
-                "output": {"max_fps": 20, "duration_ms": 0, "gamma": 1.0, "brightness_scale": 1.0, "kelvin": 3500},
-                "lights": lights_cfg,
-            },
-            indent=2,
-        )
-    )
+    config_doc = {
+        "ddp": {
+            "bind": "0.0.0.0",
+            "port": DDP_PORT,
+            "frame_timeout_ms": 100,
+        },
+        "output": {
+            "max_fps": 20,
+            "duration_ms": 0,
+            "gamma": 1.0,
+            "brightness_scale": 1.0,
+            "kelvin": LIFX_DEFAULT_KELVIN,
+            "auto_power_on": True,
+            "keepalive_seconds": 0,
+            "idle_timeout_seconds": 0,
+            "idle_power_off": False,
+        },
+        "discovery": {
+            "enabled": False,
+            "interval_seconds": 15,
+            "broadcast_addr": broadcast_addr,
+        },
+        "lights": lights_cfg,
+    }
+    sys.stdout.write(json.dumps(config_doc, indent=2) + "\n")
+    sys.stdout.flush()
     print(f"\nDiscovered {len(lights_cfg)} light(s), total RGB channels: {next_channel - 1}", file=sys.stderr)
     return 0
 
