@@ -73,8 +73,10 @@ Then edit `/etc/lifx-ddp/config.json` as needed to adjust `start_channel`, `zone
 1. Go to **Controllers** → **Add Ethernet**.
 2. Set **Protocol** to `DDP`.
 3. Set **IP Address** to the Linux host running this service.
-4. Set **Channels** to match the total channels used by your lights (e.g. `54` for the example config).
-5. In **Layout**, assign your models to the matching controller start channels (matching `start_channel` in `config.json`).
+4. Enable **Auto Size** (supported — the proxy dynamically buffers whatever channel count xLights sends), or manually set **Channels** to match the total channels used by your lights (e.g. `54` for the example config).
+5. In **Layout**, assign your models to the matching controller start channels (matching `start_channel` in `config.json`), with **String Type** set to `RGB Nodes`.
+   - If you assign a model by selecting the controller name instead of a manual start channel, set **Controller Connection → Protocol** to `WS2811` (it is only metadata for xLights' Visualizer / Upload Output and is not sent over DDP). Leave ports sequential or chained on Port `1`, and double-check each model's computed start channel matches `config.json`.
+   - Note: **Upload Output** (pushing controller/port config from xLights to the device) is not supported.
 
 ### 4. Run as a `systemd` Service
 
