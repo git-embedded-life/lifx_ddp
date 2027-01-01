@@ -67,6 +67,7 @@ Then edit `/etc/lifx-ddp/config.json` as needed to adjust `start_channel`, `zone
 - Set `discovery.enabled: true` if you want unknown lights on the LAN to be discovered and mapped automatically at runtime.
 - `output.max_fps` defaults to `20` because LIFX Wi-Fi bulbs generally perform best at 10–25 Hz. Set `output.duration_ms` (e.g. `40`–`50`) for smooth interpolation between frames.
 - `output.gamma` defaults to `1.0` (recommended if xLights handles gamma; use `2.2` if you want the proxy to apply gamma).
+- `output.power_refresh_seconds` defaults to `15` — while DDP frames are actively streaming, the proxy polls `get_power()` periodically so bulbs that were turned off externally or rebooted are automatically powered back on and restored to their last color (`0` disables polling). Power is also re-asserted on black→non-black transitions, and closed UDP transports are automatically reconnected.
 
 ### 3. Configure xLights
 

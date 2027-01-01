@@ -426,6 +426,7 @@ class ProxyConfig:
     brightness_scale: float = 1.0
     kelvin: int = LIFX_DEFAULT_KELVIN
     auto_power_on: bool = True
+    power_refresh_seconds: float = 15.0
     keepalive_seconds: float = 0.0
     frame_timeout_ms: int = 100
     idle_timeout_seconds: float = 0.0
@@ -463,6 +464,9 @@ def load_config(path: str) -> ProxyConfig:
         brightness_scale=float(out_cfg.get("brightness_scale", raw.get("brightness_scale", 1.0))),
         kelvin=_clamp_kelvin(int(out_cfg.get("kelvin", raw.get("kelvin", LIFX_DEFAULT_KELVIN)))),
         auto_power_on=bool(out_cfg.get("auto_power_on", raw.get("auto_power_on", True))),
+        power_refresh_seconds=float(
+            out_cfg.get("power_refresh_seconds", raw.get("power_refresh_seconds", 15.0))
+        ),
         keepalive_seconds=float(out_cfg.get("keepalive_seconds", raw.get("keepalive_seconds", 0.0))),
         idle_timeout_seconds=float(
             out_cfg.get("idle_timeout_seconds", raw.get("idle_timeout_seconds", 0.0))
@@ -722,8 +726,13 @@ class LIFXTarget:
 
         self._last_sent: Optional[list[HSBK]] = None
         self._last_send_time: float = 0.0
+        self._last_power_poll_time: float = 0.0
         self._power_ensured: bool = False
+        self._force_power_on: bool = False
+        self._last_had_brightness: bool = False
         self._pending_colors: Optional[list[HSBK]] = None
+        self._on_heal_needed: Optional[Callable[[], None]] = None
+        self._reconnecting: bool = False
 
     @property
     def kelvin(self) -> int:
@@ -773,10 +782,14 @@ class LIFXTarget:
         """Open a direct unicast LIFXConnection using configured IP and MAC."""
         if not self.cfg.ip:
             return
+        if self.connection is not None:
+            _close_connection(self.connection)
+            self.connection = None
         LOG.info("Connecting to LIFX light '%s' (%s @ %s)", self.cfg.name, self.cfg.mac, self.cfg.ip)
         self.connection = lifx_connection_cls(self.cfg.ip, self.cfg.mac)
         await self.connection.async_setup()
         self.device = self.connection.device
+        self._reset_delivery_state()
         await self.probe_device()
 
     async def attach_discovered(self, device: Any) -> None:
@@ -787,9 +800,73 @@ class LIFXTarget:
             _close_connection(self.connection)
             self.connection = None
         self.device = device
+        self._reset_delivery_state()
         ip_addr = getattr(device, "ip_addr", "?")
         LOG.info("Attached discovered LIFX light '%s' (%s @ %s)", self.cfg.name, self.cfg.mac, ip_addr)
         await self.probe_device()
+
+    def _reset_delivery_state(self) -> None:
+        """Clear cached delivery/power state so the next frame refreshes the bulb."""
+        self._last_sent = None
+        self._power_ensured = False
+        self._force_power_on = False
+        self._last_had_brightness = False
+
+    def transport_is_closing(self) -> bool:
+        transport = getattr(self.device, "transport", None)
+        is_closing = getattr(transport, "is_closing", None)
+        if callable(is_closing):
+            try:
+                return bool(is_closing())
+            except Exception:
+                return False
+        return False
+
+    def request_power_refresh(self, now: float, interval_seconds: float) -> bool:
+        """Poll get_power() periodically to detect external power-offs or bulb reboots."""
+        device = self.device
+        if device is None or interval_seconds <= 0 or not self.auto_power_on:
+            return False
+        if now - self._last_power_poll_time < interval_seconds:
+            return False
+        get_power = getattr(device, "get_power", None)
+        if not callable(get_power):
+            return False
+
+        self._last_power_poll_time = now
+
+        def _on_power_reply(_dev: Any, resp: Any) -> None:
+            if resp is None:
+                LOG.debug("Power poll timed out for '%s'", self.cfg.name)
+                return
+            power_level = getattr(resp, "power_level", None)
+            if power_level == 0:
+                self._power_ensured = False
+                if self._last_had_brightness:
+                    LOG.info(
+                        "Self-heal: '%s' reported power=OFF during active stream; restoring power and color",
+                        self.cfg.name,
+                    )
+                    self._force_power_on = True
+                    if self._pending_colors is None and self._last_sent is not None:
+                        self._pending_colors = list(self._last_sent)
+                    self._last_sent = None
+                    if self._on_heal_needed is not None:
+                        self._on_heal_needed()
+
+        try:
+            get_power(callb=_on_power_reply)
+            return True
+        except TypeError:
+            try:
+                get_power()
+                return True
+            except Exception:
+                LOG.debug("Power poll failed for '%s'", self.cfg.name, exc_info=True)
+                return False
+        except Exception:
+            LOG.debug("Power poll failed for '%s'", self.cfg.name, exc_info=True)
+            return False
 
     async def probe_device(self) -> None:
         """Query version/firmware/power/multizone capabilities from the light."""
@@ -887,21 +964,31 @@ class LIFXTarget:
         unchanged = self._last_sent == colors
         keepalive_due = keepalive > 0 and (now - self._last_send_time) >= keepalive
 
-        if unchanged and not keepalive_due:
+        if unchanged and not keepalive_due and not self._force_power_on:
             self._pending_colors = None
             return False
+
+        has_brightness = any(c[2] > 0 for c in colors)
+        woke_from_black = has_brightness and not self._last_had_brightness
 
         self._pending_colors = None
         self._last_sent = list(colors)
         self._last_send_time = now
+        self._last_had_brightness = has_brightness
 
         try:
-            if self.auto_power_on and any(c[2] > 0 for c in colors):
+            if self.auto_power_on and has_brightness:
                 power_level = getattr(device, "power_level", None)
-                if power_level == 0 or (power_level is None and not self._power_ensured):
+                if (
+                    self._force_power_on
+                    or woke_from_black
+                    or power_level == 0
+                    or (power_level is None and not self._power_ensured)
+                ):
                     # aiolifx Light.set_power accepts True/1/"on" (NOT 65535!).
                     device.set_power(True, duration=0, rapid=True)
                     self._power_ensured = True
+                    self._force_power_on = False
 
             if self.is_multizone:
                 if self.supports_extended and hasattr(device, "set_extended_color_zones"):
@@ -926,6 +1013,8 @@ class LIFXTarget:
             device = self.device
             device.set_power(False, duration=self.duration_ms, rapid=True)
             self._power_ensured = False
+            self._force_power_on = False
+            self._last_had_brightness = False
             self._last_sent = None
         except Exception:
             LOG.debug("Failed powering off '%s'", self.cfg.name, exc_info=True)
@@ -989,8 +1078,11 @@ class LIFXDDPProxy:
         self._transport: Optional[asyncio.DatagramTransport] = None
         self._discovery: Any = None
         self._alix: Any = None
+        self._lifx_connection_cls: Any = None
         self._products_dict: dict[int, Any] = {}
         self._ext_mz_msg_cls: Any = None
+        for target in self.targets:
+            target._on_heal_needed = self._frame_event.set
         self._next_auto_channel: int = self._compute_next_free_channel()
         self._attach_tasks: set[asyncio.Task[Any]] = set()
 
@@ -1233,6 +1325,7 @@ class LIFXDDPProxy:
                 products_dict=self._products_dict,
                 ext_mz_msg_cls=self._ext_mz_msg_cls,
             )
+            target._on_heal_needed = self._frame_event.set
             self.targets.append(target)
             self._targets_by_mac[mac] = target
             LOG.info(
@@ -1258,9 +1351,28 @@ class LIFXDDPProxy:
         if target is not None:
             LOG.warning("LIFX light '%s' (%s) went offline", target.cfg.name, mac)
 
+    def _schedule_reconnect(self, target: LIFXTarget) -> None:
+        if target._reconnecting or not target.cfg.ip or self._lifx_connection_cls is None:
+            return
+        target._reconnecting = True
+        LOG.info("Self-heal: reconnecting closed transport for '%s'", target.cfg.name)
+
+        async def _reconnect() -> None:
+            try:
+                await target.attach_direct(self._lifx_connection_cls)
+            except Exception:
+                LOG.warning("Self-heal reconnect failed for '%s'", target.cfg.name, exc_info=True)
+            finally:
+                target._reconnecting = False
+
+        task = asyncio.create_task(_reconnect())
+        self._attach_tasks.add(task)
+        task.add_done_callback(self._attach_tasks.discard)
+
     async def _flush_loop(self) -> None:
         min_interval = 1.0 / self.cfg.max_fps
         frame_timeout = self.cfg.frame_timeout_ms / 1000.0 if self.cfg.frame_timeout_ms > 0 else 0.0
+        power_refresh = self.cfg.power_refresh_seconds
 
         while not self._stop_event.is_set():
             wait_s = 0.05 if (self._dirty_ids or self.cfg.idle_timeout_seconds > 0) else 0.5
@@ -1278,9 +1390,15 @@ class LIFXDDPProxy:
 
             # Transmit latest staged frame for each target obeying max_fps.
             sent_any = False
+            stream_active = self._last_packet_time > 0 and not self._idle_handled
             for target in self.targets:
+                if target.transport_is_closing():
+                    self._schedule_reconnect(target)
+                    continue
                 if target.flush(now, min_interval):
                     sent_any = True
+                if stream_active and power_refresh > 0:
+                    target.request_power_refresh(now, power_refresh)
             if sent_any:
                 self.stats_frames_sent += 1
 
@@ -1305,6 +1423,7 @@ class LIFXDDPProxy:
         """Start DDP listener, connect/discover LIFX lights, and run until stopped."""
         alix, lifx_connection_cls, products_dict, ext_mz_msg_cls = _import_aiolifx()
         self._alix = alix
+        self._lifx_connection_cls = lifx_connection_cls
         self._products_dict = products_dict
         self._ext_mz_msg_cls = ext_mz_msg_cls
         for target in self.targets:
@@ -1499,6 +1618,7 @@ async def run_discover_cli(seconds: float, broadcast_addr: Optional[str]) -> int
             "brightness_scale": 1.0,
             "kelvin": LIFX_DEFAULT_KELVIN,
             "auto_power_on": True,
+            "power_refresh_seconds": 15,
             "keepalive_seconds": 0,
             "idle_timeout_seconds": 0,
             "idle_power_off": False,

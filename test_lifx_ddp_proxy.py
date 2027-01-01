@@ -164,6 +164,9 @@ class TestProxyRouting(unittest.TestCase):
         class FakeStrip:
             power_level = 65535
 
+            def set_power(self, value, duration=0, rapid=False):
+                pass
+
             def set_extended_color_zones(self, colors, colors_count, duration=0, apply=1, rapid=True):
                 strip_calls.append(((colors, colors_count), {"duration": duration, "apply": apply, "rapid": rapid}))
 
@@ -225,6 +228,75 @@ class TestProxyRouting(unittest.TestCase):
         self.assertIn("offset=3780", cm.output[0])
         self.assertIn("channels 3781..3792", cm.output[0])
         self.assertIn("Keep Channel Numbers", cm.output[0])
+
+    def test_self_heal_restores_power_and_color_after_external_off(self) -> None:
+        cfg = mod.ProxyConfig(
+            max_fps=100.0,
+            auto_power_on=True,
+            power_refresh_seconds=15.0,
+            lights=[mod.LightConfig(name="Bulb1", mac="aa:bb:cc:dd:ee:01", start_channel=1, mode="single")],
+        )
+        proxy = mod.LIFXDDPProxy(cfg)
+        target = proxy.targets[0]
+        device = MagicMock()
+        device.power_level = 65535
+        target.device = device
+
+        # First non-black frame ensures power is ON once even if power_level was cached as 65535.
+        target.stage_colors([(0, 65535, 65535, 3500)])
+        self.assertTrue(target.flush(10.0, 0.01))
+        self.assertEqual(device.set_power.call_count, 1)
+        device.set_power.assert_called_with(True, duration=0, rapid=True)
+        device.set_color.assert_called_with([0, 65535, 65535, 3500], duration=0, rapid=True)
+
+        # Simulate external power-off discovered by periodic get_power() poll.
+        captured_callb = {}
+
+        def fake_get_power(callb=None):
+            captured_callb["fn"] = callb
+
+        device.get_power.side_effect = fake_get_power
+        self.assertTrue(target.request_power_refresh(30.0, 15.0))
+        # Rate-limited: second call right after should not re-poll.
+        self.assertFalse(target.request_power_refresh(31.0, 15.0))
+
+        # Reply says bulb is OFF while cached frame is still non-black.
+        resp = types.SimpleNamespace(power_level=0)
+        captured_callb["fn"](device, resp)
+
+        # Next flush must re-send BOTH set_power(True) AND the last color even with no new DDP frame.
+        self.assertTrue(target.flush(32.0, 0.01))
+        self.assertEqual(device.set_power.call_count, 2)
+        self.assertEqual(device.set_color.call_count, 2)
+        device.set_color.assert_called_with([0, 65535, 65535, 3500], duration=0, rapid=True)
+
+    def test_self_heal_power_on_after_black_to_non_black(self) -> None:
+        cfg = mod.ProxyConfig(
+            max_fps=100.0,
+            auto_power_on=True,
+            lights=[mod.LightConfig(name="Bulb1", mac="aa:bb:cc:dd:ee:01", start_channel=1, mode="single")],
+        )
+        proxy = mod.LIFXDDPProxy(cfg)
+        target = proxy.targets[0]
+        device = MagicMock()
+        device.power_level = 65535
+        target.device = device
+
+        target.stage_colors([(0, 65535, 65535, 3500)])
+        target.flush(1.0, 0.01)
+        self.assertEqual(device.set_power.call_count, 1)
+
+        # Another non-black frame while staying active should NOT spam set_power.
+        target.stage_colors([(21845, 65535, 65535, 3500)])
+        target.flush(2.0, 0.01)
+        self.assertEqual(device.set_power.call_count, 1)
+
+        # Black frame then back to non-black should re-assert set_power(True) once.
+        target.stage_colors([(0, 0, 0, 3500)])
+        target.flush(3.0, 0.01)
+        target.stage_colors([(43690, 65535, 65535, 3500)])
+        target.flush(4.0, 0.01)
+        self.assertEqual(device.set_power.call_count, 2)
 
     def test_status_query_reply(self) -> None:
         proxy, _, _ = self._build_proxy()

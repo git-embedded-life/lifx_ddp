@@ -11,6 +11,7 @@
     "brightness_scale": 1.0,
     "kelvin": 3500,
     "auto_power_on": true,
+    "power_refresh_seconds": 15,
     "keepalive_seconds": 0,
     "idle_timeout_seconds": 0,
     "idle_power_off": false
